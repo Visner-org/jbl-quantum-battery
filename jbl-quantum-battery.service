@@ -2,6 +2,9 @@
 Description=JBL Quantum headset battery tray icon
 PartOf=graphical-session.target
 After=graphical-session.target
+# stop retrying after 5 failed starts in a minute (e.g. PyQt6 missing), instead of every 5 s forever
+StartLimitIntervalSec=60
+StartLimitBurst=5
 
 [Service]
 ExecStart=%h/.local/bin/jbl-quantum-battery

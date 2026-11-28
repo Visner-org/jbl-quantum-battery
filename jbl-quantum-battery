@@ -65,10 +65,22 @@ def usb_present(vendor, product):
 
 
 def read_state(fd):
-    """(headset on, level %) from an open dongle."""
+    """(headset on, level %) from an open dongle; level is None if it's off or out of range."""
     on = get_feature(fd, REPORT_LINK)[:1] == b'\x01'
-    level = get_feature(fd, REPORT_LEVEL)[0]
-    return on, level
+    if not on:
+        return False, None
+    data = get_feature(fd, REPORT_LEVEL)
+    if not data:
+        raise OSError('short HID feature report')
+    return True, (data[0] if data[0] <= 100 else None)
+
+
+def now_seconds():
+    """Clock that keeps running while the PC sleeps, so the 30-minute charging timer does too."""
+    try:
+        return time.clock_gettime(time.CLOCK_BOOTTIME)
+    except (AttributeError, OSError):
+        return time.monotonic()
 
 
 def print_once():
@@ -82,18 +94,29 @@ def print_once():
     except PermissionError:
         print(f'No permission to open {path}; install the udev rule (see README).', file=sys.stderr)
         return 1
-    on, level = read_state(fd)
-    os.close(fd)
+    except OSError as e:
+        print(f'Could not open {path}: {e}', file=sys.stderr)
+        return 1
+    try:
+        on, level = read_state(fd)
+    except OSError as e:
+        print(f'Could not read the dongle: {e}', file=sys.stderr)
+        return 1
+    finally:
+        os.close(fd)
     if not on:
         print(f'{model}: off')
         return 2
+    if level is None:
+        print(f'{model}: the dongle sent an invalid level', file=sys.stderr)
+        return 1
     print(f'{model}: {level}%')
     return 0
 
 
 def run_tray():
     from PyQt6.QtCore import Qt, QTimer, QSocketNotifier, QRectF, QPointF
-    from PyQt6.QtGui import QIcon, QPixmap, QPainter, QColor, QFont, QPolygonF, QPen
+    from PyQt6.QtGui import QIcon, QPixmap, QPainter, QColor, QFont, QPolygonF
     from PyQt6.QtWidgets import QApplication, QSystemTrayIcon, QMenu
 
     def make_icon(level, plugged, text_color):
@@ -146,6 +169,7 @@ def run_tray():
             self.last_level = None
             self.last_rise = 0.0
             self.logged = None
+            self.no_permission = False
             self.tray = QSystemTrayIcon()
             menu = QMenu()
             menu.addAction('Quit', app.quit)
@@ -161,14 +185,19 @@ def run_tray():
                 return
             try:
                 self.fd = os.open(self.dongle[0], os.O_RDWR | os.O_NONBLOCK)
+            except PermissionError:
+                self.no_permission = True  # udev rule missing
+                return
             except OSError:
-                return  # no permission (udev rule missing) or unplugged again
+                return  # unplugged again
+            self.no_permission = False
             self.notifier = QSocketNotifier(self.fd, QSocketNotifier.Type.Read)
             self.notifier.activated.connect(self.on_input)
 
         def close_dev(self):
             if self.notifier:
                 self.notifier.setEnabled(False)
+                self.notifier.deleteLater()  # may be running inside its own signal
                 self.notifier = None
             if self.fd is not None:
                 os.close(self.fd)
@@ -184,6 +213,9 @@ def run_tray():
                 except OSError:
                     self.close_dev()  # dongle unplugged
                     break
+                if not d:  # end of file: treat as unplugged instead of looping forever
+                    self.close_dev()
+                    break
                 if d[:1] == bytes([INPUT_LINK_EVENT]):
                     link_changed = True
                     log(f'dongle says headset turned {"on" if d[1:2] == b"\x01" else "off"}')
@@ -197,17 +229,21 @@ def run_tray():
             if self.fd is not None:
                 try:
                     on, level = read_state(self.fd)
-                    if on and level <= 100:
+                    if on and level is not None:
                         self.state = (level, self.is_charging(level, usb_present(VENDOR, self.dongle[2])))
                 except OSError:
                     self.close_dev()
+            if self.state is None:
+                # off or gone: forget the cable state, so plugging in meanwhile counts as new
+                self.was_plugged = False
+                self.last_level = None
             self.log_state()
             self.update()
 
         def log_state(self):
             """One journal line per change, so drop-outs can be looked up later."""
             if self.fd is None:
-                now = 'dongle not found'
+                now = 'no permission to open the dongle (udev rule missing?)' if self.no_permission else 'dongle not found'
             elif self.state is None:
                 now = 'headset off'
             else:
@@ -218,7 +254,7 @@ def run_tray():
 
         def is_charging(self, level, plugged):
             """Plugged in, below 100%, and the level went up within the last 30 minutes."""
-            now = time.monotonic()
+            now = now_seconds()
             if not plugged:
                 self.was_plugged = False
             elif not self.was_plugged or (self.last_level is not None and level > self.last_level):
@@ -233,13 +269,14 @@ def run_tray():
                     self.tray.hide()
                     self.shown = False
                 return
-            if self.shown != self.state:
+            text = self.app.palette().windowText().color()
+            key = (self.state, text.rgba())  # redraw after a light/dark theme switch too
+            if self.shown != key:
                 level, plugged = self.state  # plugged = charging
-                text = self.app.palette().windowText().color()
                 self.tray.setIcon(make_icon(level, plugged, text))
                 self.tray.setToolTip(f'{self.dongle[1]}: {level}%' + (' (charging)' if plugged else ''))
                 self.tray.show()
-                self.shown = self.state
+                self.shown = key
 
     app = QApplication(sys.argv)
     app.setApplicationName('jbl-quantum-battery')
@@ -259,6 +296,9 @@ def main():
     if args and args[0] in ('-h', '--help'):
         print(__doc__.strip())
         return 0
+    if args:
+        print(f'Unknown option: {args[0]} (see --help)', file=sys.stderr)
+        return 2
     return run_tray()
 
 

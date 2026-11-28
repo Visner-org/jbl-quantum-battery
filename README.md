@@ -31,7 +31,7 @@ cd jbl-quantum-battery
 
 This puts the script in `~/.local/bin`, adds a systemd user service that starts it with your desktop session, and installs a udev rule (asks for sudo once). The rule lets the logged-in user read the dongle.
 
-`jbl-quantum-battery --print` prints the level once, for scripts or status bars. Exit code 0 means it printed a level, 2 means the headset is off, and 1 means it found no dongle or lacks permission.
+`jbl-quantum-battery --print` prints the level once, for scripts or status bars. Exit code 0 means it printed a level, 2 means the headset is off, and 1 means it found no dongle, lacks permission or got no valid reading.
 
 Remove it with `./uninstall.sh`.
 
